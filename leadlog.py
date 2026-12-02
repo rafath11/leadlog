@@ -9,10 +9,10 @@ actually come from, what booked, and what each source is worth.
 Zero dependencies. Data lives in a plain CSV you own (leads.csv).
 
 Usage:
-    python3 leadlog.py add --source "Facebook ad" --booked yes --value 450
-    python3 leadlog.py add --source "Google search" --booked no
-    python3 leadlog.py report              # current month
-    python3 leadlog.py report --month 2026-10
+  python3 leadlog.py add --source "Facebook ad" --booked yes --value 450
+  python3 leadlog.py add --source "Google search" --booked no
+  python3 leadlog.py report              # current month
+  python3 leadlog.py report --month 2026-10
 """
 
 import argparse
@@ -60,6 +60,8 @@ def cmd_add(args):
         parsed_value = parse_value(args.value)
         if parsed_value is None:
             fail("--value must be a number, e.g. --value 450")
+        if args.booked != "yes":
+            fail("--value can only be used when --booked is yes")
         value = format(parsed_value, ".2f")
     row = {
         "date": date.today().isoformat(),
@@ -89,10 +91,8 @@ def read_rows(month=None):
             rows = list(reader)
     except (OSError, csv.Error) as exc:
         fail(f"Could not read {CSV_FILE.name}: {exc}")
-
     if month:
         rows = [row for row in rows if (row.get("date") or "").startswith(month)]
-
     return rows
 
 
@@ -108,7 +108,6 @@ def validate_month(month):
         date(year, month_number, 1)
     except (ValueError, AttributeError):
         fail("--month must be a valid YYYY-MM value")
-
     return month
 
 
@@ -136,7 +135,7 @@ def cmd_report(args):
         if booked == "yes":
             s["booked"] += 1
         value = parse_value(row.get("value"))
-        if value is not None:
+        if booked == "yes" and value is not None:
             s["value"] += value
 
     total_leads = sum(s["leads"] for s in by_source.values())

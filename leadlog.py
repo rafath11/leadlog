@@ -9,22 +9,28 @@ actually come from, what booked, and what each source is worth.
 Zero dependencies. Data lives in a plain CSV you own (leads.csv).
 
 Usage:
-  python3 leadlog.py add --source "Facebook ad" --booked yes --value 450
-  python3 leadlog.py add --source "Google search" --booked no
-  python3 leadlog.py report              # current month
-  python3 leadlog.py report --month 2026-10
+    python3 leadlog.py add --source "Facebook ad" --booked yes --value 450
+    python3 leadlog.py add --source "Google search" --booked no
+    python3 leadlog.py report              # current month
+    python3 leadlog.py report --month 2026-10
 """
 
 import argparse
 import csv
+import errno
+import os
 import sys
+import time
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 CSV_FILE = Path(__file__).with_name("leads.csv")
+LOCK_FILE = CSV_FILE.with_name(".leads.csv.lock")
 FIELDS = ["date", "source", "booked", "value", "note"]
+LOCK_TIMEOUT_SECONDS = 10.0
+LOCK_RETRY_SECONDS = 0.05
 
 
 def fail(message):
@@ -32,8 +38,66 @@ def fail(message):
     raise SystemExit(1)
 
 
+class CSVFileLock:
+    """Cross-process lock for the local CSV file.
+
+    Uses the lock file as an atomic mutual-exclusion primitive. It works on
+    platforms supporting O_CREAT | O_EXCL and leaves no stale-lock ambiguity:
+    stale locks are removed only if they are older than the timeout period.
+    """
+
+    def __init__(self, timeout=LOCK_TIMEOUT_SECONDS):
+        self.timeout = timeout
+        self.acquired = False
+
+    def __enter__(self):
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                fd = os.open(
+                    LOCK_FILE,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+                os.close(fd)
+                self.acquired = True
+                return self
+            except FileExistsError:
+                try:
+                    age = time.time() - LOCK_FILE.stat().st_mtime
+                    if age > self.timeout:
+                        try:
+                            LOCK_FILE.unlink()
+                            continue
+                        except (FileNotFoundError, PermissionError):
+                            pass
+                except FileNotFoundError:
+                    continue
+                except PermissionError:
+                    pass
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    fail(
+                        f"Could not lock {CSV_FILE.name}: another process is using it"
+                    )
+                time.sleep(min(LOCK_RETRY_SECONDS, remaining))
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if self.acquired:
+            try:
+                LOCK_FILE.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.EACCES):
+                    fail(f"Could not remove lock file {LOCK_FILE.name}: {exc}")
+        return False
+
+
 def ensure_file():
     if not CSV_FILE.exists():
+        CSV_FILE.touch(mode=0o600)
         with CSV_FILE.open("w", newline="", encoding="utf-8") as f:
             csv.DictWriter(f, fieldnames=FIELDS).writeheader()
 
@@ -63,6 +127,7 @@ def cmd_add(args):
         if args.booked != "yes":
             fail("--value can only be used when --booked is yes")
         value = format(parsed_value, ".2f")
+
     row = {
         "date": date.today().isoformat(),
         "source": args.source.strip(),
@@ -72,27 +137,87 @@ def cmd_add(args):
     }
     if not row["source"]:
         fail("--source cannot be empty")
-    with CSV_FILE.open("a", newline="", encoding="utf-8") as f:
-        csv.DictWriter(f, fieldnames=FIELDS).writerow(row)
+
+    with CSVFileLock():
+        ensure_file()
+
+        # Re-read under the lock and append through a temporary file. This
+        # makes the update atomic and prevents concurrent reads from seeing
+        # a partially-written or incomplete CSV record.
+        try:
+            with CSV_FILE.open("r", newline="", encoding="utf-8") as source:
+                reader = csv.reader(source)
+                records = list(reader)
+        except (OSError, csv.Error) as exc:
+            fail(f"Could not read {CSV_FILE.name}: {exc}")
+
+        if not records:
+            records = [FIELDS]
+
+        expected_header = FIELDS
+        if records[0] != expected_header:
+            missing_fields = [
+                field for field in FIELDS
+                if field not in records[0]
+            ]
+            if missing_fields:
+                fail(
+                    f"{CSV_FILE.name} is missing required column(s): "
+                    + ", ".join(missing_fields)
+                )
+
+        temporary_file = CSV_FILE.with_name(f".{CSV_FILE.name}.tmp")
+        try:
+            with temporary_file.open("w", newline="", encoding="utf-8") as target:
+                writer = csv.DictWriter(
+                    target,
+                    fieldnames=FIELDS,
+                    extrasaction="ignore",
+                )
+                writer.writeheader()
+                for existing_record in records[1:]:
+                    if len(existing_record) == len(FIELDS):
+                        writer.writerow(dict(zip(FIELDS, existing_record)))
+                writer.writerow(row)
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(temporary_file, CSV_FILE)
+        except (OSError, csv.Error) as exc:
+            try:
+                temporary_file.unlink()
+            except FileNotFoundError:
+                pass
+            fail(f"Could not update {CSV_FILE.name}: {exc}")
+
     booked_txt = "booked" if row["booked"] == "yes" else "not booked"
     print(f"Logged: {row['source']} — {booked_txt} ({row['date']})")
 
 
 def read_rows(month=None):
     ensure_file()
-    try:
-        with CSV_FILE.open(newline="", encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            if reader.fieldnames is None:
-                fail(f"{CSV_FILE.name} is missing a CSV header")
-            missing_fields = [field for field in FIELDS if field not in reader.fieldnames]
-            if missing_fields:
-                fail(f"{CSV_FILE.name} is missing required column(s): " + ", ".join(missing_fields))
-            rows = list(reader)
-    except (OSError, csv.Error) as exc:
-        fail(f"Could not read {CSV_FILE.name}: {exc}")
+    with CSVFileLock():
+        try:
+            with CSV_FILE.open(newline="", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                if reader.fieldnames is None:
+                    fail(f"{CSV_FILE.name} is missing a CSV header")
+                missing_fields = [
+                    field for field in FIELDS if field not in reader.fieldnames
+                ]
+                if missing_fields:
+                    fail(
+                        f"{CSV_FILE.name} is missing required column(s): "
+                        + ", ".join(missing_fields)
+                    )
+                rows = list(reader)
+        except (OSError, csv.Error) as exc:
+            fail(f"Could not read {CSV_FILE.name}: {exc}")
+
     if month:
-        rows = [row for row in rows if (row.get("date") or "").startswith(month)]
+        rows = [
+            row for row in rows
+            if (row.get("date") or "").startswith(month)
+        ]
     return rows
 
 
@@ -102,8 +227,6 @@ def validate_month(month):
         year = int(year_text)
         month_number = int(month_text)
         if len(year_text) != 4 or len(month_text) != 2:
-            raise ValueError
-        if month_number < 1 or month_number > 12:
             raise ValueError
         date(year, month_number, 1)
     except (ValueError, AttributeError):
@@ -119,21 +242,27 @@ def cmd_report(args):
         print(f"No leads logged for {month} yet.")
         return
 
-    by_source = defaultdict(lambda: {"leads": 0, "booked": 0, "value": Decimal("0.00")})
+    by_source = defaultdict(
+        lambda: {"leads": 0, "booked": 0, "value": Decimal("0.00")}
+    )
+
     for line_number, row in enumerate(rows, start=2):
         source = (row.get("source") or "").strip()
         if not source:
             fail(f"Missing source in {CSV_FILE.name} on line {line_number}")
+
         booked = (row.get("booked") or "").strip().lower()
         if booked not in ("yes", "no"):
             fail(
                 f"Invalid booked value in {CSV_FILE.name} on line "
                 f"{line_number}: {booked!r}"
             )
+
         s = by_source[source]
         s["leads"] += 1
         if booked == "yes":
             s["booked"] += 1
+
         value = parse_value(row.get("value"))
         if booked == "yes" and value is not None:
             s["value"] += value
@@ -146,24 +275,30 @@ def cmd_report(args):
     )
 
     print(f"\nLead report — {month}")
-    print(f"{'Source':<24} {'Leads':>6} {'Booked':>7} {'Booked $':>10}")
+    print(f"{'Source':<24}{'Leads':>6}{'Booked':>7}{'Booked $':>10}")
     print("-" * 50)
 
-    for source, s in sorted(by_source.items(), key=lambda kv: -kv[1]["booked"]):
+    for source, s in sorted(
+        by_source.items(),
+        key=lambda kv: -kv[1]["booked"],
+    ):
         print(
-            f"{source:<24} {s['leads']:>6} "
-            f"{s['booked']:>7} {s['value']:>10.2f}"
+            f"{source:<24}{s['leads']:>6} "
+            f"{s['booked']:>7}{s['value']:>10.2f}"
         )
 
     print("-" * 50)
     print(
-        f"{'TOTAL':<24} {total_leads:>6} "
+        f"{'TOTAL':<24}{total_leads:>6} "
         f"{total_booked:>7} {total_value:>10.2f}"
     )
 
     if total_leads:
         rate = 100.0 * total_booked / total_leads
-        print(f"Booking rate: {rate:.0f}%  ({total_booked} of {total_leads} leads)")
+        print(
+            f"Booking rate: {rate:.0f}%  "
+            f"({total_booked} of {total_leads} leads)"
+        )
 
     print("\nCompare this with what your ad dashboard claims. The phone log wins.")
 
@@ -171,7 +306,7 @@ def cmd_report(args):
 def main():
     p = argparse.ArgumentParser(description="Tiny lead-source tracker.")
     sub = p.add_subparsers(dest="cmd", required=True)
-
+  
     a = sub.add_parser("add", help="Log one lead (one call/text).")
     a.add_argument(
         "--source",
@@ -193,11 +328,11 @@ def main():
         help="Any note — name, job type, neighborhood (optional)",
     )
     a.set_defaults(func=cmd_add)
-
+  
     r = sub.add_parser("report", help="Monthly report by source.")
     r.add_argument("--month", help="YYYY-MM (default: current month)")
     r.set_defaults(func=cmd_report)
-
+  
     args = p.parse_args()
     args.func(args)
 

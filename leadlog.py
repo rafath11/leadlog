@@ -141,29 +141,37 @@ def cmd_add(args):
     with CSVFileLock():
         ensure_file()
 
-        # Re-read under the lock and append through a temporary file. This
-        # makes the update atomic and prevents concurrent reads from seeing
-        # a partially-written or incomplete CSV record.
+        # Re-read under the lock and append through a temporary file. Reading
+        # and writing by header name preserves manually reordered columns and
+        # prevents existing values from being shifted into the wrong field.
         try:
             with CSV_FILE.open("r", newline="", encoding="utf-8") as source:
-                reader = csv.reader(source)
-                records = list(reader)
-        except (OSError, csv.Error) as exc:
+                reader = csv.DictReader(source)
+                header = reader.fieldnames
+                if header is None:
+                    records = []
+                else:
+                    records = list(reader)
+        except (OSError, csv.Error, UnicodeDecodeError) as exc:
             fail(f"Could not read {CSV_FILE.name}: {exc}")
 
-        if not records:
-            records = [FIELDS]
-
-        expected_header = FIELDS
-        if records[0] != expected_header:
-            missing_fields = [
-                field for field in FIELDS
-                if field not in records[0]
-            ]
+        if header is None:
+            header = FIELDS
+        else:
+            missing_fields = [field for field in FIELDS if field not in header]
             if missing_fields:
                 fail(
                     f"{CSV_FILE.name} is missing required column(s): "
                     + ", ".join(missing_fields)
+                )
+            duplicate_fields = [
+                field for field in set(header)
+                if header.count(field) > 1
+            ]
+            if duplicate_fields:
+                fail(
+                    f"{CSV_FILE.name} has duplicate column(s): "
+                    + ", ".join(sorted(duplicate_fields))
                 )
 
         temporary_file = CSV_FILE.with_name(f".{CSV_FILE.name}.tmp")
@@ -171,13 +179,12 @@ def cmd_add(args):
             with temporary_file.open("w", newline="", encoding="utf-8") as target:
                 writer = csv.DictWriter(
                     target,
-                    fieldnames=FIELDS,
+                    fieldnames=header,
                     extrasaction="ignore",
                 )
                 writer.writeheader()
-                for existing_record in records[1:]:
-                    if len(existing_record) == len(FIELDS):
-                        writer.writerow(dict(zip(FIELDS, existing_record)))
+                for existing_record in records:
+                    writer.writerow(existing_record)
                 writer.writerow(row)
                 target.flush()
                 os.fsync(target.fileno())
@@ -306,7 +313,7 @@ def cmd_report(args):
 def main():
     p = argparse.ArgumentParser(description="Tiny lead-source tracker.")
     sub = p.add_subparsers(dest="cmd", required=True)
-  
+
     a = sub.add_parser("add", help="Log one lead (one call/text).")
     a.add_argument(
         "--source",
@@ -328,11 +335,11 @@ def main():
         help="Any note — name, job type, neighborhood (optional)",
     )
     a.set_defaults(func=cmd_add)
-  
+
     r = sub.add_parser("report", help="Monthly report by source.")
     r.add_argument("--month", help="YYYY-MM (default: current month)")
     r.set_defaults(func=cmd_report)
-  
+
     args = p.parse_args()
     args.func(args)
 

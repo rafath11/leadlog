@@ -47,6 +47,31 @@ class LeadlogTests(unittest.TestCase):
         self.assertEqual(rows[1]["note"], "Website caller")
         self.assertEqual(rows[1]["owner"], "")
 
+    def test_report_rejects_duplicate_columns(self):
+        header = ["date", "source", "booked", "value", "value"]
+        with leadlog.CSV_FILE.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=header)
+            writer.writeheader()
+            writer.writerow({
+                "date": "2026-12-01",
+                "source": "Facebook ad",
+                "booked": "yes",
+                "value": "450.00",
+            })
+
+        with self.assertRaises(SystemExit) as raised:
+            leadlog.read_rows("2026-12")
+
+        self.assertEqual(raised.exception.code, 1)
+
+    def test_report_rejects_non_utf8_csv_cleanly(self):
+        leadlog.CSV_FILE.write_bytes(b"\xff\xfe")
+
+        with self.assertRaises(SystemExit) as raised:
+            leadlog.read_rows("2026-12")
+
+        self.assertEqual(raised.exception.code, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

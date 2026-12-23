@@ -113,7 +113,10 @@ def parse_value(raw_value):
         fail(f"Invalid job value in {CSV_FILE.name}: {raw_value!r}")
     if value < 0:
         fail(f"Job value cannot be negative in {CSV_FILE.name}: {raw_value!r}")
-    return value.quantize(Decimal("0.01"))
+    try:
+        return value.quantize(Decimal("0.01"))
+    except InvalidOperation:
+        fail(f"Invalid job value in {CSV_FILE.name}: {raw_value!r}")
 
 
 def cmd_add(args):
@@ -216,8 +219,20 @@ def read_rows(month=None):
                         f"{CSV_FILE.name} is missing required column(s): "
                         + ", ".join(missing_fields)
                     )
+                duplicate_fields = [
+                    field for field in set(reader.fieldnames)
+                    if reader.fieldnames.count(field) > 1
+                ]
+                if duplicate_fields:
+                    fail(
+                        f"{CSV_FILE.name} has duplicate column(s): "
+                        + ", ".join(sorted(
+                            field for field in duplicate_fields
+                            if field is not None
+                        ))
+                    )
                 rows = list(reader)
-        except (OSError, csv.Error) as exc:
+        except (OSError, csv.Error, UnicodeDecodeError) as exc:
             fail(f"Could not read {CSV_FILE.name}: {exc}")
 
     if month:

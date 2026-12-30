@@ -204,6 +204,8 @@ def cmd_add(args):
 
 
 def read_rows(month=None):
+    if month:
+        validate_month(month)
     ensure_file()
     with CSVFileLock():
         try:
@@ -236,10 +238,24 @@ def read_rows(month=None):
             fail(f"Could not read {CSV_FILE.name}: {exc}")
 
     if month:
-        rows = [
-            row for row in rows
-            if (row.get("date") or "").startswith(month)
-        ]
+        filtered_rows = []
+        for line_number, row in enumerate(rows, start=2):
+            raw_date = (row.get("date") or "").strip()
+            try:
+                row_date = date.fromisoformat(raw_date)
+            except (TypeError, ValueError):
+                fail(
+                    f"Invalid date in {CSV_FILE.name} on line "
+                    f"{line_number}: {raw_date!r}"
+                )
+            if row_date.isoformat() != raw_date:
+                fail(
+                    f"Invalid date in {CSV_FILE.name} on line "
+                    f"{line_number}: {raw_date!r}"
+                )
+            if row_date.strftime("%Y-%m") == month:
+                filtered_rows.append(row)
+        rows = filtered_rows
     return rows
 
 
